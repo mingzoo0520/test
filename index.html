@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MATH survivor</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; padding: 24px 14px; min-height: 100vh; background: #0b1020; color: #eef4ff; font: 16px system-ui, sans-serif; }
+main { max-width: 960px; margin: auto; }
+h1 { margin: 0 0 14px; font-size: clamp(30px,5vw,50px); letter-spacing: -.05em; }
+h1 span { color: #8ff2cd; }
+.hud { display: flex; justify-content: space-between; gap: 8px; padding: 12px 0; flex-wrap: wrap; }
+output { color: #8ff2cd; font-variant-numeric: tabular-nums; }
+.arena { position: relative; overflow: hidden; border-radius: 18px; border: 1px solid #3a4967; }
+canvas { display: block; width: 100%; background: #141f35; }
+.panel { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; background: #0b1020d9; padding: 12px; }
+.panel[hidden] { display: none; }
+h2 { margin: 0; }
+.portrait { width: clamp(48px, 12vw, 112px); height: auto; margin: 0 auto 4px; background: transparent; }
+.panel p { margin: 8px 0 12px; font-size: clamp(11px, 2.2vw, 16px); }
+.panel h2 { font-size: clamp(14px, 3vw, 27px); }
+@media (max-width: 430px) { .portrait { display: none; } .panel button { padding: 6px 12px; } }
+p { color: #cbd6e9; }
+button { justify-self: center; border: 0; border-radius: 10px; padding: 10px 20px; background: #8ff2cd; color: #101b29; font: bold 16px system-ui; cursor: pointer; }
+button:focus-visible { outline: 3px solid white; outline-offset: 3px; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span>MATH</span> survivor</h1>
+  <section class="hud" aria-label="게임 상태">
+    <span>체력 <output id="health">100 / 100</output></span>
+    <span>생존 <output id="time">00:00</output></span>
+    <span>처치 <output id="kills">0</output></span>
+  </section>
+  <div class="arena">
+    <canvas id="field" width="960" height="540" aria-label="몬스터가 등장하는 경기장"></canvas>
+    <div class="panel" id="panel">
+      <canvas class="portrait" id="portrait" width="120" height="110" aria-hidden="true"></canvas>
+      <h2 id="message">네잎이와 살아남기</h2>
+      <p id="summary">몬스터를 피하세요. 가장 가까운 몬스터를 자동으로 공격합니다.</p>
+      <button id="start" type="button">게임 시작</button>
+    </div>
+  </div>
+  <p>이동 <strong>WASD / 방향키</strong> · 공격 <strong>자동</strong></p>
+</main>
+<script>
+"use strict";
+
+const canvas = document.querySelector("#field");
+const ctx = canvas.getContext("2d");
+const {width, height} = canvas;
+const panel = document.querySelector("#panel");
+const message = document.querySelector("#message");
+const summary = document.querySelector("#summary");
+const start = document.querySelector("#start");
+const health = document.querySelector("#health");
+const time = document.querySelector("#time");
+const kills = document.querySelector("#kills");
+
+const input = new Set();
+const movementKeys = new Set(["KeyW", "KeyA", "KeyS", "KeyD",
+  "ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight"]);
+let game;
+let lastFrame = 0;
+
+function newGame() {
+  return {
+    running: false, elapsed: 0, kills: 0, spawnIn: 0.4,
+    fireIn: 0, hurtIn: 0, enemies: [], shots: [],
+    player: {x: width / 2, y: height / 2, r: 15, hp: 100}
+  };
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function distance(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function overlaps(a, b) {
+  return distance(a, b) <= a.r + b.r;
+}
+
+function movePlayer(dt) {
+  const {player} = game;
+  const x = Number(input.has("KeyD") || input.has("ArrowRight"))
+    - Number(input.has("KeyA") || input.has("ArrowLeft"));
+  const y = Number(input.has("KeyS") || input.has("ArrowDown"))
+    - Number(input.has("KeyW") || input.has("ArrowUp"));
+  const length = Math.hypot(x, y) || 1;
+  player.x = clamp(player.x + x / length * 230 * dt, player.r, width - player.r);
+  player.y = clamp(player.y + y / length * 230 * dt, player.r, height - player.r);
+}
+
+function spawnEnemy() {
+  const side = Math.floor(Math.random() * 4);
+  const horizontal = side < 2;
+  const margin = 24;
+  game.enemies.push({
+    x: horizontal ? Math.random() * width : side === 2 ? -margin : width + margin,
+    y: horizontal ? side === 0 ? -margin : height + margin : Math.random() * height,
+    r: 16, hp: 2, speed: 56 + Math.random() * 34 + Math.min(42, game.elapsed * 0.7)
+  });
+}
+
+function fire() {
+  const {player, enemies} = game;
+  let target;
+  let range = Infinity;
+  for (const enemy of enemies) {
+    const gap = distance(player, enemy);
+    if (gap < range) {
+      target = enemy;
+      range = gap;
+    }
+  }
+  if (!target) return;
+  const angle = Math.atan2(target.y - player.y, target.x - player.x);
+  game.shots.push({
+    x: player.x, y: player.y, r: 5, life: 2.4,
+    vx: Math.cos(angle) * 460, vy: Math.sin(angle) * 460
+  });
+  game.fireIn = 0.52;
+}
+
+function update(dt) {
+  const {player, enemies, shots} = game;
+  game.elapsed += dt;
+  movePlayer(dt);
+  game.spawnIn -= dt;
+  if (game.spawnIn <= 0) {
+    spawnEnemy();
+    game.spawnIn = Math.max(0.32, 1.05 - game.elapsed * 0.013);
+  }
+  game.fireIn -= dt;
+  if (game.fireIn <= 0) fire();
+
+  for (const enemy of enemies) {
+    const gap = distance(player, enemy);
+    if (gap > 0) {
+      const step = Math.min(gap, enemy.speed * dt);
+      enemy.x += (player.x - enemy.x) / gap * step;
+      enemy.y += (player.y - enemy.y) / gap * step;
+    }
+  }
+
+  for (const shot of shots) {
+    shot.life -= dt;
+    if (shot.life <= 0) continue;
+    shot.x += shot.vx * dt;
+    shot.y += shot.vy * dt;
+    const target = enemies.find(enemy => enemy.hp > 0 && overlaps(shot, enemy));
+    if (target) {
+      target.hp -= 1;
+      shot.life = 0;
+      if (target.hp === 0) game.kills += 1;
+    }
+  }
+  game.shots = shots.filter(shot => shot.life > 0);
+  game.enemies = enemies.filter(enemy => enemy.hp > 0);
+
+  game.hurtIn -= dt;
+  if (game.hurtIn <= 0 && game.enemies.some(enemy => overlaps(player, enemy))) {
+    player.hp = Math.max(0, player.hp - 10);
+    game.hurtIn = 0.75;
+    if (player.hp === 0) {
+      game.running = false;
+      input.clear();
+      message.textContent = "게임 종료";
+      summary.textContent = "생존 " + formatTime(game.elapsed) + " · 처치 " + game.kills;
+      start.textContent = "다시 시작";
+      panel.hidden = false;
+      start.focus();
+    }
+  }
+}
+
+function circle(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+// Elliptical silhouettes, directional lighting, and ground shadows
+// give the characters depth while the arena uses its existing 2D coordinates.
+function shadedOval(context, x, y, rx, ry, light, mid, dark) {
+  context.save();
+  context.translate(x, y);
+  context.scale(rx, ry);
+  const paint = context.createRadialGradient(-0.37, -0.56, 0.05, 0.08, 0.12, 1.13);
+  paint.addColorStop(0, light);
+  paint.addColorStop(0.48, mid);
+  paint.addColorStop(1, dark);
+  context.fillStyle = paint;
+  context.beginPath();
+  context.arc(0, 0, 1, 0, Math.PI * 2);
+  context.fill();
+  context.restore();
+}
+
+function oval(context, x, y, rx, ry, color) {
+  context.fillStyle = color;
+  context.beginPath();
+  context.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
+  context.fill();
+}
+
+function drawHero(context, x, y, lift, hurt) {
+  oval(context, x, y + 11, 16, 5, "#060c19a0");
+  context.save();
+  context.translate(x, y - lift);
+  shadedOval(context, -8, 7, 6, 5, "#f1fff3", "#79d8c5", "#225e71");
+  shadedOval(context, 8, 7, 6, 5, "#f1fff3", "#79d8c5", "#225e71");
+  shadedOval(context, 0, 2, 14, 10, "#dcfff1", "#51d6b9", "#207980");
+  shadedOval(context, 0, -8, 17, 13, hurt ? "#fff2e8" : "#e2ffcf",
+    hurt ? "#ff9e92" : "#61e99b", hurt ? "#ad405e" : "#218568");
+
+  for (const [leafX, leafY] of [[-4, -24], [4, -24], [-4, -19], [4, -19]]) {
+    shadedOval(context, leafX, leafY, 4.5, 4.5, "#f4ffa1", "#9fee60", "#2a966a");
+  }
+
+  shadedOval(context, 0, -7, 13, 8, "#396885", "#183249", "#091a2e");
+  oval(context, -5.2, -7.5, 1.65, 2.8, "#a7fff1");
+  oval(context, 5.2, -7.5, 1.65, 2.8, "#a7fff1");
+  context.strokeStyle = "#a7fff1";
+  context.lineWidth = 1.15;
+  context.lineCap = "round";
+  context.beginPath();
+  context.arc(0, -5, 2.2, 0.2, Math.PI - 0.2);
+  context.stroke();
+  context.restore();
+}
+
+function drawSlime(enemy) {
+  const {x, y, hp} = enemy;
+  const bounce = Math.sin(game.elapsed * 7 + x * 0.043) * 1.6;
+  oval(ctx, x, y + 11, 15, 5, "#060c198c");
+  shadedOval(ctx, x, y - 1 - bounce, 16, 14 + bounce,
+    "#ffe3ff", hp === 2 ? "#ba7af6" : "#ef96c8", "#573687");
+  oval(ctx, x - 5, y - 1 - bounce, 1.8, 2.5, "#2e2048");
+  oval(ctx, x + 5, y - 1 - bounce, 1.8, 2.5, "#2e2048");
+  oval(ctx, x, y + 4 - bounce, 2, 1.1, "#57315b");
+}
+
+function draw() {
+  ctx.fillStyle = "#141f35";
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = "#2c3b56";
+  for (let y = 20; y < height; y += 26) {
+    for (let x = 20; x < width; x += 26) ctx.fillRect(x, y, 2, 2);
+  }
+  for (const shot of game.shots) circle(shot.x, shot.y, shot.r, "#ffdf86");
+
+  const player = game.player;
+  const lift = Math.sin(game.elapsed * 8) * 1.7;
+  const characters = [...game.enemies, player].sort((a, b) => a.y - b.y);
+  for (const character of characters) {
+    if (character === player) drawHero(ctx, player.x, player.y, lift, game.hurtIn > 0.55);
+    else drawSlime(character);
+  }
+}
+
+function formatTime(seconds) {
+  const whole = Math.floor(seconds);
+  return [Math.floor(whole / 60), whole % 60]
+    .map(part => String(part).padStart(2, "0")).join(":");
+}
+
+function renderHud() {
+  health.value = game.player.hp + " / 100";
+  time.value = formatTime(game.elapsed);
+  kills.value = game.kills;
+}
+
+function frame(now) {
+  const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 1 / 30) : 0;
+  lastFrame = now;
+  if (game.running) {
+    update(dt);
+    renderHud();
+    draw();
+  }
+  requestAnimationFrame(frame);
+}
+
+window.addEventListener("keydown", event => {
+  if (!game.running || !movementKeys.has(event.code)) return;
+  event.preventDefault();
+  input.add(event.code);
+});
+window.addEventListener("keyup", event => input.delete(event.code));
+window.addEventListener("blur", () => input.clear());
+document.addEventListener("visibilitychange", () => {
+  input.clear();
+  lastFrame = 0;
+});
+start.addEventListener("click", () => {
+  game = newGame();
+  game.running = true;
+  input.clear();
+  panel.hidden = true;
+  renderHud();
+  draw();
+});
+
+const portrait = document.querySelector("#portrait").getContext("2d");
+portrait.scale(2.6, 2.6);
+drawHero(portrait, 23, 27, 0, false);
+game = newGame();
+draw();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
